@@ -9,12 +9,12 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/andygrunwald/vdf"
 	"github.com/pterm/pterm"
@@ -35,20 +35,23 @@ var rootCmd = &cobra.Command{
 			slog.Error(err.Error())
 			return
 		}
-		flaresolverrEndpoin, err := cmd.Flags().GetString("flaresolverr")
+		client := new(Client)
+		endpoint, err := cmd.Flags().GetString("endpoint")
 		if err != nil {
 			slog.Error(err.Error())
 			return
 		}
-		client := NewCFClient("steam_ui", flaresolverrEndpoin)
-		err = client.CreateSession()
+		lang, err := cmd.Flags().GetString("lang")
 		if err != nil {
 			slog.Error(err.Error())
 			return
 		}
-		defer client.DestroySession()
-
-		logLevel = "debug"
+		currencyCode, err := cmd.Flags().GetString("currency_code")
+		if err != nil {
+			slog.Error(err.Error())
+			return
+		}
+		client.Init(endpoint, lang, currencyCode)
 		switch logLevel {
 		case "debug":
 			slog.SetLogLoggerLevel(slog.LevelDebug)
@@ -108,17 +111,19 @@ func init() {
 	// Cobra supports persistent flags, which, if defined here,
 	// will be global for your application.
 
-	// rootCmd.PersistentFlags().StringVar(&cfgFile, "config", "", "config file (default is $HOME/.manifest.yaml)")
-
 	// Cobra also supports local flags, which will only run
 	// when this action is called directly.
 	rootCmd.Flags().StringP("log", "l", "info", "日志等级, debug, info, warn, error")
-	// flareSolverr url
-	rootCmd.Flags().StringP("flaresolverr", "f", "http://localhost:8191/v1", "flaresolverr server endpoint")
+	// endpoint
+	rootCmd.Flags().StringP("endpoint", "e", "https://store.steampowered.com", "steam endpoint")
+	// language
+	rootCmd.Flags().String("lang", "", "language default is empty, use input query content lang")
+	// currency code price currency
+	rootCmd.Flags().String("currency_code", "cn", "currency code default is CNY, use input query content currency code")
 }
 
 type SearchGameAppResp struct {
-	Games []GameInfo `json:"games"`
+	Games []GameInfo `json:"items"`
 }
 
 func (s *SearchGameAppResp) SelectApp() (*GameInfo, error) {
@@ -126,14 +131,14 @@ func (s *SearchGameAppResp) SelectApp() (*GameInfo, error) {
 		return nil, errors.New("game not found")
 	}
 	data := make(pterm.TableData, 1+len(s.Games))
-	data[0] = []string{"Index", "AppID", "GameName", "GameType", "NameSimpleChinese"}
+	data[0] = []string{"Index", "AppID", "GameName", "GameType", "Platforms"}
 	for i, game := range s.Games {
 		data[i+1] = []string{
 			strconv.Itoa(i),
 			strconv.Itoa(game.AppID),
 			game.Name,
 			game.Type,
-			game.NameSimpleChinese,
+			game.PlatformString(),
 		}
 	}
 	err := pterm.DefaultTable.WithHasHeader().WithData(data).Render()
@@ -155,13 +160,32 @@ func (s *SearchGameAppResp) SelectApp() (*GameInfo, error) {
 }
 
 type GameInfo struct {
-	AppID             int    `json:"appid"`
-	Name              string `json:"name"`
-	Type              string `json:"type"`
-	NameSimpleChinese string `json:"name_schinese"`
-	IsFreeApp         bool   `json:"isfreeapp"`
-	UpdateTime        string `json:"update_time"`
-	ChangeNumber      int    `json:"change_number"`
+	AppID     int    `json:"id"`
+	Name      string `json:"name"`
+	Type      string `json:"type"`
+	TinyImage string `json:"tiny_image"`
+	Platforms struct {
+		Windows bool `json:"windows"`
+		Mac     bool `json:"mac"`
+		Linux   bool `json:"linux"`
+	} `json:"platforms"`
+}
+
+func (g *GameInfo) PlatformString() string {
+	if g == nil {
+		return ""
+	}
+	platforms := make([]string, 0, 3)
+	if g.Platforms.Windows {
+		platforms = append(platforms, "windows")
+	}
+	if g.Platforms.Mac {
+		platforms = append(platforms, "mac")
+	}
+	if g.Platforms.Linux {
+		platforms = append(platforms, "linux")
+	}
+	return strings.Join(platforms, "|")
 }
 
 // FindManifest find manifest
@@ -301,7 +325,7 @@ func (g *GameInfo) GetDirPath() string {
 type Tree struct {
 	Entries []*TreeEntry `json:"tree,omitempty"`
 
-	// hanle Entries vdf set value
+	// handle Entries vdf set value
 	Depots Depots
 }
 
@@ -338,8 +362,8 @@ func (t *Tree) SaveVDFLua(dirPath string, appID int) error {
 	fileName := filepath.Join(dirPath, appIDStr+".lua")
 	var sb bytes.Buffer
 	sb.WriteString(fmt.Sprintf("addappid(%d)\n", appID))
-	for depotID, descryptionKey := range t.Depots.Entries {
-		sb.WriteString(fmt.Sprintf("addappid(%s,0,%q)\n", depotID, descryptionKey))
+	for depotID, decryptionKey := range t.Depots.Entries {
+		sb.WriteString(fmt.Sprintf("addappid(%s,0,%q)\n", depotID, decryptionKey))
 		// find depot id manifest
 		for i := range t.Entries {
 			// t.Entries[i].Path format {depot_id}_{manifest_id}.manifest
@@ -467,133 +491,69 @@ func (d *Depots) InitFromMapAny(src map[string]any) error {
 		if !ok {
 			return fmt.Errorf("depot id %s value not equal map[string]any %T", depotID, val)
 		}
-		descryptionKey, ok := depotInfo["DecryptionKey"].(string)
+		decryptionKey, ok := depotInfo["DecryptionKey"].(string)
 		if !ok {
 			return fmt.Errorf("depot id %s DecryptionKey not equal string %T", depotID, val)
 		}
-		d.Entries[depotID] = descryptionKey
+		d.Entries[depotID] = decryptionKey
 	}
 
 	return nil
 }
 
-type FSRequest struct {
-	Cmd        string `json:"cmd"`
-	URL        string `json:"url"`
-	MaxTimeout int    `json:"maxTimeout"`
-	Session    string `json:"session,omitempty"`
+type Client struct {
+	client *resty.Client
+	// 语言
+	Language string
+	// 货币
+	CurrencyCode string
 }
 
-type FSCookie struct {
-	Name  string `json:"name"`
-	Value string `json:"value"`
+func (m *Client) Init(endpoint string, language string, currencyCode string) {
+	if m == nil {
+		return
+	}
+	m.client = resty.New().SetTimeout(90 * time.Second).SetBaseURL(endpoint)
+	m.Language = language
+	m.CurrencyCode = currencyCode
 }
 
-type FSSolution struct {
-	Status    int        `json:"status"`
-	Body      string     `json:"response"`
-	Cookies   []FSCookie `json:"cookies"`
-	UserAgent string     `json:"userAgent"`
-}
-
-type FSResponse struct {
-	Status   string     `json:"status"`
-	Message  string     `json:"message"`
-	Solution FSSolution `json:"solution"`
-}
-
-func (m *FSResponse) GetJSONBody() ([]byte, error) {
+// GetByName search for a game by name or app id
+func (m *Client) GetByName(name string) ([]byte, error) {
 	if m == nil {
 		return nil, nil
 	}
-
-	left := strings.IndexByte(m.Solution.Body, '{')
-	if left < 0 {
-		return nil, errors.New("malformed response: missing JSON body")
+	lang := m.Language
+	if len(lang) == 0 {
+		lang = steamLang(name)
 	}
-	right := strings.LastIndexByte(m.Solution.Body, '}')
-	if right < left {
-		return nil, errors.New("malformed response: missing JSON body")
-	}
-	return []byte(m.Solution.Body[left : right+1]), nil
-}
-
-type CFClient struct {
-	client  *resty.Client
-	session string
-}
-
-func NewCFClient(session, endpoint string) *CFClient {
-	return &CFClient{
-		client:  resty.New().SetTimeout(90 * time.Second).SetBaseURL(endpoint),
-		session: session, // pin session name，Flare Solverr It will reuse the same browser
-	}
-}
-
-func (c *CFClient) call(payload FSRequest) (*FSResponse, error) {
-	resp, err := c.client.R().
-		SetBody(payload).
-		SetContentType("application/json").
-		Post(c.client.BaseURL())
+	resp, err := m.
+		client.
+		R().
+		SetQueryParams(map[string]string{
+			"l":    lang,
+			"cc":   m.CurrencyCode,
+			"term": name, // support search by name or app id
+		}).
+		Get("/api/storesearch/")
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("search %s failed: %w", name, err)
 	}
-	slog.Debug("call",
-		slog.Any("payload", payload),
-		slog.String("raw", string(resp.Bytes())),
-	)
-	var result FSResponse
-	if resp.StatusCode() != http.StatusOK {
-		return nil, fmt.Errorf("FlareSolverr err: %s", result.Message)
+	defer resp.Body.Close()
+	if !resp.IsStatusSuccess() {
+		return nil, fmt.Errorf("search %s failed: %s body %s", name, resp.Status(), resp.Bytes())
 	}
-	err = json.Unmarshal(resp.Bytes(), &result)
-	if err != nil {
-		return nil, err
-	} else if result.Status != "ok" {
-		return nil, fmt.Errorf("FlareSolverr err: %s", result.Message)
-	}
-
-	return &result, nil
+	return resp.Bytes(), nil
 }
 
-// GetByName All requests go through FlareSolver, no need for HTTP at all. Direct client connection
-func (c *CFClient) GetByName(name string) ([]byte, error) {
-	const Remote = "https://steamui.com/api/loadGames.php"
-	values := url.Values{}
-	values.Add("search", name)
-	encode := values.Encode()
-	remote := Remote + "?" + encode
-
-	slog.Debug("Get", slog.String("remote", remote))
-
-	spinner, err := pterm.DefaultSpinner.Start("Searching for " + name + "...")
-	if err != nil {
-		return nil, err
+// 返回 Steam 的 l 参数
+func steamLang(s string) string {
+	for _, r := range s {
+		switch {
+		case unicode.Is(unicode.Han, r):
+			return "schinese"
+		}
 	}
 
-	result, err := c.call(FSRequest{
-		Cmd:        "request.get",
-		URL:        remote,
-		MaxTimeout: 60000,
-		Session:    c.session, // Reuse sessions, use those that have already passed the challenge directly, no need to revalidate
-	})
-	if err != nil {
-		spinner.Fail("Search failed: " + err.Error())
-		return nil, err
-	}
-
-	spinner.Success("Search completed")
-	return result.GetJSONBody()
-}
-
-// CreateSession reuse the same browser
-func (c *CFClient) CreateSession() error {
-	_, err := c.call(FSRequest{Cmd: "sessions.create", Session: c.session})
-	return err
-}
-
-// DestroySession close the browser
-func (c *CFClient) DestroySession() error {
-	_, err := c.call(FSRequest{Cmd: "sessions.destroy", Session: c.session})
-	return err
+	return "english"
 }
